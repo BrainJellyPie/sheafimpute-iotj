@@ -4,3 +4,5 @@ scipy>=1.10
 pandas>=2.0
 pypots>=1.5
 einops>=0.7
+h5py>=3.8
+psutil>=5.9

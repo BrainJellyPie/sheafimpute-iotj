@@ -16,9 +16,11 @@ VARIANTS = {
     "sheaf_spatial": dict(kw=dict(lags=(1, 2, 4), learn_maps=True, learn_tmaps=False), shrink=None, train=True),
     "sheaf":     dict(kw=dict(lags=(1, 2, 4), learn_maps=True, learn_tmaps=True), shrink=None, train=True),
     "level":     dict(kw=dict(lags=(1, 2, 4), learn_maps=True, learn_tmaps=True), shrink=None, train=True, level=True),
+    "sheaf_same": dict(kw=dict(lags=(1, 2, 4), learn_maps=True, learn_tmaps=True, same_type=True), shrink=None, train=True),
+    "level_same": dict(kw=dict(lags=(1, 2, 4), learn_maps=True, learn_tmaps=True, same_type=True), shrink=None, train=True, level=True),
     "idlevel":   dict(kw=dict(lags=(1, 2, 4), learn_maps=False, learn_tmaps=False), shrink=0.0, train=True, level=True),
 }
-SHRINK = {"mhealth": 1e-2, "beijing": 1e-2, "pems08": 1e-2, "pemsd7": 1e-2}
+SHRINK = {}          # shrinkage strength of the maps per dataset, set by the experiment script
 
 
 def _t(x):
@@ -50,7 +52,7 @@ def train_gmrf(ds, name, variant, seed, steps=400, bs=32, lr=0.02, log=print, va
     rng = np.random.default_rng(seed)
     cls = LevelSheafGMRF if cfg.get("level") else SheafGMRF
     model = cls(ds, **cfg["kw"])
-    shrink = SHRINK[name] if cfg["shrink"] is None else cfg["shrink"]
+    shrink = SHRINK.get(name, 0.0) if cfg["shrink"] is None else cfg["shrink"]
     hist = []
     if not cfg["train"]:
         return model, dict(train_time=0.0, hist=hist, n_params=0)

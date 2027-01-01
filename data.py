@@ -2,14 +2,20 @@
 
 Every dataset is stored as padded node tensors X[w, t, n, d] (standardized), an
 observation mask O (1 = value exists in the raw data and the slot is a real channel),
-a node/slot description and a sensor graph.  Four datasets:
+a node/slot description and a sensor graph.  Datasets:
 
   mhealth : body sensor network, 3 heterogeneous nodes (chest 5 ch, ankle 9, arm 9)
   beijing : 12 air-quality stations x 10 variables (pollutants + weather)
   pems08  : 170 freeway detectors x {flow, occupancy, speed}
   pemsd7  : 228 freeway detectors x speed (homogeneous control dataset)
+  opportunity : 39 body-worn, object and ambient motion sensors with four channel sets
+  london  : 24 air-quality stations with four channel sets and long natural gaps (KDD Cup 2018)
+  kddbj   : 35 air-quality stations x 6 pollutants with long natural gaps (KDD Cup 2018)
+  pemsbay : 325 freeway detectors x speed
+  pemsd7l : 1,026 freeway detectors x speed
+A suffix _t96 selects windows of 96 steps (for example beijing_t96).
 """
-import os, glob, json
+import os, glob, json, pickle
 import numpy as np
 import pandas as pd
 
@@ -58,6 +64,9 @@ class SensorData:
         for (i, j), w in zip(self.edges, self.edge_w):
             A[i, j] = A[j, i] = w
         self.adj = A
+        self.Xro = self.Oro = None      # overlapping test windows
+        self.gap_masks = None           # observation masks of raw windows with natural gaps
+        self.overlap = dict(va=1, te=1, ro=1)       # windows that share each time step
 
     def flat(self, X):
         """(W,T,N,D) -> (W,T,C)"""
@@ -82,13 +91,35 @@ def _windows(arr, T, stride):
     return np.stack([arr[s:s + T] for s in starts])
 
 
-def _split_series(Xn, On, T, train_stride, fr=(0.7, 0.1)):
+def _split_series(Xn, On, T, train_stride, fr=(0.7, 0.1), val_stride=None, test_stride=None):
     L = Xn.shape[0]
     a, b = int(L * fr[0]), int(L * (fr[0] + fr[1]))
     out = []
-    for lo, hi, st in [(0, a, train_stride), (a, b, T), (b, L, T)]:
+    for lo, hi, st in [(0, a, train_stride), (a, b, val_stride or T), (b, L, test_stride or T)]:
         out.append((_windows(Xn[lo:hi], T, st), _windows(On[lo:hi], T, st)))
     return out
+
+
+def _add_rolling(ds, Xn, On, T, stride, fr=(0.7, 0.1)):
+    """Overlapping windows over the test part of a series (24-step windows)."""
+    if T != 24:
+        return ds
+    b = int(len(Xn) * (fr[0] + fr[1]))
+    ds.Xro, ds.Oro = _windows(Xn[b:], T, stride), _windows(On[b:], T, stride)
+    return ds
+
+
+def _add_gaps(ds, On, T, stride, min_frac=0.05):
+    """Observation masks of the raw windows that lost at least min_frac of their values."""
+    G = _windows(On, T, stride)
+    fr = 1 - G[:, :, ds.valid].mean((1, 2))
+    ds.gap_masks = G[(fr >= min_frac) & (fr < 1)]
+    return ds
+
+
+def _long(T):
+    """Window strides (train, validation, test): T = 24 keeps the main protocol."""
+    return dict(train_stride=12) if T == 24 else dict(train_stride=T // 4, val_stride=T // 4, test_stride=T // 8)
 
 
 def _standardize(X, O, train_frac=0.7, mean=None, std=None):
@@ -136,7 +167,7 @@ BEIJING_COORDS = {
 BJ_VARS = ["PM2.5", "PM10", "SO2", "NO2", "CO", "O3", "TEMP", "PRES", "DEWP", "WSPM"]
 
 
-def load_beijing(T=24, train_stride=12):
+def load_beijing(T=24):
     fs = sorted(glob.glob(f"{DATA}/beijing/PRSA_Data_20130301-20170228/*.csv"))
     names, mats = [], []
     for f in fs:
@@ -147,22 +178,23 @@ def load_beijing(T=24, train_stride=12):
     O = ~np.isnan(X)
     X = np.nan_to_num(X)
     Xn, mu, sd = _standardize(X, O)
-    sp = _split_series(Xn, O, T, train_stride)
+    sp = _split_series(Xn, O, T, **_long(T))
     coords = np.array([BEIJING_COORDS[n] for n in names])
     E, w, _ = _knn_graph(coords, k=4)
     node_slots = [list(range(10))] * 12
-    return SensorData("Beijing-AQ", [s[0] for s in sp], [s[1] for s in sp], names, node_slots,
-                      BJ_VARS, list(range(10)), BJ_VARS, E, w, coords=coords, dt_label="1 h", T=T,
-                      mean=mu, std=sd)
+    ds = SensorData("Beijing-AQ", [s[0] for s in sp], [s[1] for s in sp], names, node_slots,
+                    BJ_VARS, list(range(10)), BJ_VARS, E, w, coords=coords, dt_label="1 h", T=T,
+                    mean=mu, std=sd)
+    return _add_gaps(_add_rolling(ds, Xn, O, T, T // 4), O, T, 6)
 
 
-def load_pems08(T=24, train_stride=12):
+def load_pems08(T=24):
     x = np.load(f"{DATA}/pems08/PEMS08.npz")["data"].astype(float)  # (L,170,3)
     O = np.ones_like(x, bool)
     dead = (x[..., 0] == 0) & (x[..., 1] == 0)          # loop reported nothing
     O[dead, 0] = False; O[dead, 1] = False
     Xn, mu, sd = _standardize(x, O)
-    sp = _split_series(Xn, O, T, train_stride)
+    sp = _split_series(Xn, O, T, **_long(T))
     e = pd.read_csv(f"{DATA}/pems08/PEMS08.csv")
     sig = e["cost"].std()
     Ed = {}
@@ -174,34 +206,207 @@ def load_pems08(T=24, train_stride=12):
     E = sorted(Ed)
     names = [f"D{i}" for i in range(170)]
     node_slots = [[0, 1, 2]] * 170
-    return SensorData("PEMS08", [s[0] for s in sp], [s[1] for s in sp], names, node_slots,
-                      ["flow", "occupancy", "speed"], [0, 1, 2], ["flow", "occupancy", "speed"],
-                      E, [Ed[k] for k in E], dt_label="5 min", T=T, mean=mu, std=sd)
+    ds = SensorData("PEMS08", [s[0] for s in sp], [s[1] for s in sp], names, node_slots,
+                    ["flow", "occupancy", "speed"], [0, 1, 2], ["flow", "occupancy", "speed"],
+                    E, [Ed[k] for k in E], dt_label="5 min", T=T, mean=mu, std=sd)
+    return _add_rolling(ds, Xn, O, T, T // 4)
 
 
-def load_pemsd7(T=24, train_stride=12):
+def load_pemsd7(T=24):
     v = pd.read_csv(f"{DATA}/pemsd7/PeMSD7_V_228.csv", header=None).values.astype(float)
     W = pd.read_csv(f"{DATA}/pemsd7/PeMSD7_W_228.csv", header=None).values.astype(float)
     x = v[:, :, None]
     O = np.ones_like(x, bool)
     Xn, mu, sd = _standardize(x, O)
-    sp = _split_series(Xn, O, T, train_stride)
-    # STGCN weight convention: w = exp(-d^2/sigma2) on d/10000, thresholded at eps=0.5
+    sp = _split_series(Xn, O, T, **_long(T))
+    E, w = _pems_graph(W)
+    st = pd.read_csv(f"{DATA}/pemsd7/PeMSD7_M_Station_Info_228.csv")
+    coords = st[["Latitude", "Longitude"]].values
+    names = [f"S{i}" for i in range(228)]
+    ds = SensorData("PeMSD7", [s[0] for s in sp], [s[1] for s in sp], names, [[0]] * 228,
+                    ["speed"], [0], ["speed"], E, w, coords=coords,
+                    dt_label="5 min", T=T, mean=mu, std=sd)
+    return _add_rolling(ds, Xn, O, T, T // 4)
+
+
+def _pems_graph(W, eps=0.5):
+    """STGCN weight convention: w = exp(-d^2/sigma2) on d/10000, thresholded at eps."""
+    n = len(W)
     d2 = (W / 10000.0) ** 2
     Wk = np.exp(-d2 / 0.1)
-    Wk = Wk * (Wk >= 0.5)
+    Wk = Wk * (Wk >= eps)
     np.fill_diagonal(Wk, 0)
     for i in np.nonzero((Wk > 0).sum(1) == 0)[0]:   # attach isolated detectors to nearest
         dd = W[i].copy(); dd[i] = np.inf
         j = int(np.argmin(dd))
         Wk[i, j] = Wk[j, i] = float(np.exp(-d2[i, j] / 0.1))
-    E = [(i, j) for i in range(228) for j in range(i + 1, 228) if Wk[i, j] > 0]
-    st = pd.read_csv(f"{DATA}/pemsd7/PeMSD7_M_Station_Info_228.csv")
-    coords = st[["Latitude", "Longitude"]].values
-    names = [f"S{i}" for i in range(228)]
-    return SensorData("PeMSD7", [s[0] for s in sp], [s[1] for s in sp], names, [[0]] * 228,
-                      ["speed"], [0], ["speed"], E, [Wk[i, j] for i, j in E], coords=coords,
+    E = [(i, j) for i in range(n) for j in range(i + 1, n) if Wk[i, j] > 0]
+    return E, [Wk[i, j] for i, j in E]
+
+
+def load_pemsd7l(T=24):
+    x = pd.read_csv(f"{DATA}/pemsd7l/PeMSD7_V_1026.csv", header=None).values.astype(float)[:, :, None]
+    W = pd.read_csv(f"{DATA}/pemsd7l/PeMSD7_W_1026.csv", header=None).values.astype(float)
+    O = np.ones_like(x, bool)
+    Xn, mu, sd = _standardize(x, O)
+    sp = _split_series(Xn, O, T, train_stride=24, val_stride=12, test_stride=6)
+    E, w = _pems_graph(W)
+    n = x.shape[1]
+    return SensorData("PeMSD7(L)", [s[0] for s in sp], [s[1] for s in sp], [f"L{i}" for i in range(n)],
+                      [[0]] * n, ["speed"], [0], ["speed"], E, w, dt_label="5 min", T=T, mean=mu, std=sd)
+
+
+def load_pemsbay(T=24, days=60):
+    import h5py
+    with h5py.File(f"{DATA}/pemsbay/PEMS-BAY.h5") as f:
+        g = f["speed"]
+        ids, x = g["axis0"][:], g["block0_values"][:days * 288].astype(float)[:, :, None]
+    O = x > 0                                             # zero speed marks a lost record
+    with open(f"{DATA}/pemsbay/adj_mx_bay.pkl", "rb") as f:
+        A = np.array(pickle.load(f, encoding="latin1")[2], np.float32)
+    Xn, mu, sd = _standardize(x, O)
+    sp = _split_series(Xn, O, T, train_stride=24, val_stride=12, test_stride=6)
+    n = x.shape[1]
+    A = np.maximum(A, A.T); np.fill_diagonal(A, 0)
+    for i in np.nonzero((A > 0).sum(1) == 0)[0]:          # attach isolated detectors by speed correlation
+        c = np.corrcoef(Xn[:len(Xn) // 2, :, 0].T)[i]; c[i] = -1
+        j = int(np.argmax(c)); A[i, j] = A[j, i] = max(float(c[j]), 0.1)
+    E = [(i, j) for i in range(n) for j in range(i + 1, n) if A[i, j] > 0]
+    return SensorData("PEMS-BAY", [s[0] for s in sp], [s[1] for s in sp], [str(c) for c in ids],
+                      [[0]] * n, ["speed"], [0], ["speed"], E, [float(A[i, j]) for i, j in E],
                       dt_label="5 min", T=T, mean=mu, std=sd)
+
+
+def _corr_graph(S, k=4):
+    """Join each node to the k nodes whose series S[:, n] (nan = missing) correlates most with its own."""
+    C = pd.DataFrame(S).corr(min_periods=50).fillna(0).values.copy()
+    np.fill_diagonal(C, -1)
+    E = set()
+    for i in range(len(C)):
+        for j in np.argsort(-C[i])[:k]:
+            E.add((min(i, int(j)), max(i, int(j))))
+    E = sorted(E)
+    return E, [float(np.clip(C[i, j], 0.05, 1)) for i, j in E]
+
+
+KDD_VARS = ["PM2.5", "PM10", "NO2", "CO", "O3", "SO2"]
+
+
+def _read_kdd(city):
+    S, on = {}, False
+    with open(f"{DATA}/kdd/kdd_cup_2018_dataset_with_missing_values.tsf", encoding="cp1252") as f:
+        for ln in f:
+            ln = ln.strip()
+            if on and ln:
+                a = ln.split(":")
+                if a[1] != city:
+                    continue
+                v = np.array([np.nan if z == "?" else float(z) for z in a[-1].split(",")])
+                S.setdefault(a[2], {})[a[3]] = v
+            elif ln.startswith("@data"):
+                on = True
+    L = max(len(v) for s in S.values() for v in s.values())
+    return S, L
+
+
+def _load_kdd(city, label, T=24, neighbors=4):
+    S, L = _read_kdd(city)
+    names = sorted(S)
+    node_slots, D = [], 0
+    for n in names:                     # a channel lost for more than 90% of the record is left out
+        node_slots.append([k for k, v in enumerate(KDD_VARS) if v in S[n] and np.isnan(S[n][v]).mean() < 0.9])
+    used = sorted({k for s in node_slots for k in s})
+    remap = {k: i for i, k in enumerate(used)}
+    D = max(len(s) for s in node_slots)
+    X = np.full((L, len(names), D), np.nan)
+    for i, n in enumerate(names):
+        for d, k in enumerate(node_slots[i]):
+            v = S[n][KDD_VARS[k]]
+            X[L - len(v):, i, d] = v    # all records end at the same hour
+    O = ~np.isnan(X)
+    X = np.nan_to_num(X)
+    Xn, mu, sd = _standardize(X, O)
+    sp = _split_series(Xn, O, T, train_stride=6, val_stride=6, test_stride=6)
+    a = int(L * 0.7)
+    E, w = _corr_graph(np.where(O, Xn, np.nan)[:a, :, 0], neighbors)      # PM2.5 is measured at each station
+    nm = [KDD_VARS[k] for k in used]
+    ds = SensorData(label, [s[0] for s in sp], [s[1] for s in sp], names,
+                    [[remap[k] for k in s] for s in node_slots], nm, list(range(len(nm))), nm, E, w,
+                    dt_label="1 h", T=T, mean=mu, std=sd)
+    ds.learn_mean = True
+    return _add_gaps(ds, O, T, 6)
+
+
+def load_london(T=24, k=23):
+    """The 24 stations are linked to each other; k = 4 gives a higher validation error."""
+    return _load_kdd("London", "London-AQ", T, k)
+
+
+def load_kddbj(T=24):
+    return _load_kdd("Beijing", "Beijing-KDD", T)
+
+
+# (first column in the file, number of channels, channel types, sensor family)
+_ACC, _GYR, _MAG = [0, 1, 2], [3, 4, 5], [6, 7, 8]
+OPP_NODES = ([(1 + 3 * i, _ACC, "body acc") for i in range(12)] +
+             [(37 + 13 * i, _ACC + _GYR + _MAG, "body imu") for i in range(5)] +
+             [(c, _ACC + _GYR, "shoe") for c in (108, 124)] +
+             [(134 + 5 * i, _ACC + _GYR[:2], "object") for i in range(12)] +
+             [(207 + 3 * i, _ACC, "ambient") for i in range(8)])
+
+
+def load_opportunity(T=50, down=3):
+    """30 Hz recordings averaged to 10 Hz; ADL1-3 and Drill train, ADL4 validates, ADL5 tests."""
+    slots = [s for _, s, _ in OPP_NODES]
+    N, D = len(slots), max(len(s) for s in slots)
+    parts = {"tr": [], "va": [], "te": []}
+    for f in sorted(glob.glob(f"{DATA}/opportunity/S*.dat")):
+        R = pd.read_csv(f, sep=" ", header=None, dtype=np.float32).values
+        L = len(R) // down
+        X = np.full((L, N, D), np.nan)
+        for n, (c0, sl, fam) in enumerate(OPP_NODES):
+            V = R[:L * down, c0:c0 + len(sl)].astype(float)
+            lim = np.array([16000.0 if k in _ACC else (np.inf) for k in sl])     # accelerometer range, mg
+            bad = np.abs(V) > lim
+            if fam == "object":                                                    # 10-bit turn-rate output
+                bad |= np.array([k in _GYR for k in sl]) & ((V < 0) | (V > 1023))
+            V[bad] = np.nan
+            V = V.reshape(L, down, -1)
+            ok = (~np.isnan(V)).sum(1) >= 2
+            X[:, n, :len(sl)] = np.where(ok, np.nansum(V, 1) / np.maximum((~np.isnan(V)).sum(1), 1), np.nan)
+        k = "va" if "ADL4" in f else "te" if "ADL5" in f else "tr"
+        parts[k].append(X)
+    tr = np.concatenate(parts["tr"])
+    O = ~np.isnan(tr)
+    _, mu, sd = _standardize(np.nan_to_num(tr), O, train_frac=1.0)
+    # objects and doors rest most of the time; readings are limited to ten standard deviations
+    z = lambda X: np.where(np.isnan(X), 0.0, np.clip((np.nan_to_num(X) - mu) / sd, -10, 10)).astype(np.float32)
+    out = []
+    for k, st in [("tr", 3 * T), ("va", 2 * T), ("te", T)]:
+        out.append((np.concatenate([_windows(z(X), T, st) for X in parts[k]]),
+                    np.concatenate([_windows(~np.isnan(X), T, st) for X in parts[k]])))
+    # movement intensity per second of each sensor, for the graph
+    A = []
+    for X in parts["tr"]:
+        L = len(X) // 10
+        with np.errstate(all="ignore"):
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                A.append(np.nanmean(np.nanstd(X[:L * 10, :, :3].reshape(L, 10, N, 3), 1), -1))
+    E, w = _corr_graph(np.log1p(np.concatenate(A)))
+    fam = [f for _, _, f in OPP_NODES]
+    names = [f"{f} {i}" for i, f in enumerate(fam)]
+    types = ["acc-x", "acc-y", "acc-z", "gyr-x", "gyr-y", "gyr-z", "mag-x", "mag-y", "mag-z"]
+    ds = SensorData("OPPORTUNITY", [o[0] for o in out], [o[1] for o in out], names, slots, types,
+                    [0, 0, 0, 1, 1, 1, 2, 2, 2], ["acc", "gyro", "mag"], E, w, dt_label="0.1 s", T=T,
+                    mean=mu, std=sd)
+    ds.family = fam
+    ds.learn_mean = True
+    G = np.concatenate([_windows(~np.isnan(X), T, T) for k in parts for X in parts[k]])
+    fr = 1 - G[:, :, ds.valid].mean((1, 2))
+    ds.gap_masks = G[(fr >= 0.05) & (fr < 1)]
+    return ds
 
 
 MH_SLOTS = ["acc-x", "acc-y", "acc-z", "ecg-1", "ecg-2", "gyr-x", "gyr-y", "gyr-z",
@@ -242,7 +447,8 @@ def load_mhealth(down=5):
 
 
 LOADERS = {"mhealth": load_mhealth, "beijing": load_beijing, "pems08": load_pems08,
-           "pemsd7": load_pemsd7}
+           "pemsd7": load_pemsd7, "opportunity": load_opportunity, "london": load_london,
+           "kddbj": load_kddbj, "pemsbay": load_pemsbay, "pemsd7l": load_pemsd7l}
 
 
 def load(name):
@@ -251,7 +457,8 @@ def load(name):
     if os.path.exists(f):
         with open(f, "rb") as fh:
             return pickle.load(fh)
-    ds = LOADERS[name]()
+    base, _, long = name.partition("_t")
+    ds = LOADERS[base](T=int(long)) if long else LOADERS[base]()
     with open(f, "wb") as fh:
         pickle.dump(ds, fh, protocol=4)
     return ds
@@ -301,8 +508,16 @@ def mask_modality(ds, O, rng, frac=0.7, base=0.05):
     return O & E
 
 
+def mask_gaps(ds, O, rng):
+    """Hide known values where a randomly chosen raw window of the same network lost them."""
+    G = ds.gap_masks
+    return O & ~G[rng.integers(len(G), size=len(O))]
+
+
 def make_eval_mask(ds, O, pattern, rate, seed):
     rng = np.random.default_rng(seed)
+    if pattern == "gaps":
+        return mask_gaps(ds, O, rng)
     if pattern == "point":
         return mask_point(ds, O, rate, rng)
     if pattern == "node":
@@ -333,16 +548,22 @@ def sample_train_mask(ds, O, rng):
     return E
 
 
+_MULTI = [("point", 0.5), ("point", 0.8), ("node", 0.3), ("modality", 0.7)]
+_SINGLE = [("point", 0.5), ("point", 0.8), ("node", 0.3)]
 EVAL_CELLS = {  # main-table cells (pattern, rate)
-    "mhealth": [("point", 0.5), ("point", 0.8), ("node", 0.3), ("modality", 0.7)],
-    "beijing": [("point", 0.5), ("point", 0.8), ("node", 0.3), ("modality", 0.7)],
-    "pems08": [("point", 0.5), ("point", 0.8), ("node", 0.3), ("modality", 0.7)],
-    "pemsd7": [("point", 0.5), ("point", 0.8), ("node", 0.3)],
+    "mhealth": _MULTI, "beijing": _MULTI, "pems08": _MULTI, "pemsd7": _SINGLE,
+    "opportunity": _MULTI, "london": _MULTI, "kddbj": _MULTI, "pemsbay": _SINGLE, "pemsd7l": _SINGLE,
 }
+GAP_SETS = ("beijing", "opportunity", "london", "kddbj")     # networks with natural gaps
 SWEEP = {"point": [0.2, 0.4, 0.6, 0.8, 0.9], "node": [0.1, 0.3, 0.5, 0.7]}
 
 
+def eval_cells(name):
+    return EVAL_CELLS[name.partition("_t")[0]]
+
+
 if __name__ == "__main__":
-    for n in LOADERS:
+    import sys
+    for n in (sys.argv[1:] or LOADERS):
         ds = load(n)
         print(json.dumps(ds.summary()))

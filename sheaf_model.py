@@ -25,7 +25,7 @@ def isp(x):  # inverse softplus
 
 class SheafGMRF(nn.Module):
     def __init__(self, ds, lags=(1, 2, 4), learn_maps=True, learn_tmaps=True, learn_weights=True,
-                 identity_edges_only=False, init_tau=0.05, tw=(1.0, 0.3, 0.1)):
+                 identity_edges_only=False, same_type=False, init_tau=0.05, tw=(1.0, 0.3, 0.1)):
         super().__init__()
         N, D, K = ds.N, ds.D, ds.K
         self.N, self.D, self.K, self.T = N, D, K, ds.T
@@ -48,6 +48,9 @@ class SheafGMRF(nn.Module):
         # rows allowed to be non-zero
         rowmask = match if identity_edges_only else torch.ones(E, K)
         self.register_buffer("rowmask", rowmask)
+        # same_type: each edge row reads only the channel of its own type, and lag maps are diagonal
+        self.same_type = same_type
+        self.register_buffer("Ps", P[src]); self.register_buffer("Pd", P[dst])
         self.learn_maps = learn_maps
         if learn_maps:
             self.Fs = nn.Parameter(Fs0.clone()); self.Fd = nn.Parameter(Fd0.clone())
@@ -63,6 +66,8 @@ class SheafGMRF(nn.Module):
         self.u_raw = nn.ParameterList([nn.Parameter(torch.full((N, D), isp(tw[i] if i < len(tw) else 0.05)),
                                                     requires_grad=learn_weights) for i, _ in enumerate(self.lags)])
         self.tau_raw = nn.Parameter(torch.full((N, D), isp(init_tau)), requires_grad=learn_weights)
+        # prior mean of each channel, learned where long gaps make the training means refer to different periods
+        self.mean = nn.Parameter(torch.zeros(N, D), requires_grad=learn_maps and getattr(ds, "learn_mean", False))
 
     # ---------------- parameters -------------------------------------------------
     def maps(self):
@@ -70,6 +75,8 @@ class SheafGMRF(nn.Module):
         if self.learn_maps:
             Fs = self.Fs * self.rowmask[:, :, None] * cm[self.src][:, None, :]
             Fd = self.Fd * self.rowmask[:, :, None] * cm[self.dst][:, None, :]
+            if self.same_type:
+                Fs, Fd = Fs * self.Ps, Fd * self.Pd
         else:
             Fs, Fd = self.Fs0, self.Fd0
         return Fs, Fd
@@ -77,6 +84,8 @@ class SheafGMRF(nn.Module):
     def tmaps(self):
         if self.learn_tmaps:
             vm = self.valid[:, :, None] * self.valid[:, None, :]
+            if self.same_type:
+                vm = vm * torch.eye(self.D)[None]
             return [a * vm for a in self.A]
         return [self.A0 for _ in self.lags]
 
@@ -100,7 +109,7 @@ class SheafGMRF(nn.Module):
     # Internal layout: xn (N, D, B, T) contiguous -> spatial work is a batched matmul over edges.
     def pack(self):
         Fs, Fd = self.maps(); W, U, tau = self.weights(); A = self.tmaps()
-        return dict(Fs=Fs, Fd=Fd, W=W, U=U, tau=tau, A=A)
+        return dict(Fs=Fs, Fd=Fd, W=W, U=U, tau=tau, A=A, mean=self.mean * self.valid)
 
     @staticmethod
     def to_int(x):
@@ -136,7 +145,72 @@ class SheafGMRF(nn.Module):
             out[..., :-l] -= back
         return out
 
+    def _assemble(self, P):
+        """Sparse matrices of one precision product, assembled once per parameter set (solves only)."""
+        N, D = self.N, self.D
+        k = torch.nonzero(self.valid.reshape(-1)).ravel()
+        pos = torch.full((N * D,), -1, dtype=torch.long); pos[k] = torch.arange(len(k))
+        nd = torch.arange(N)
+
+        def csr(blocks):                       # blocks: list of (row nodes, column nodes, (n, D, D) values)
+            r, c, v = [], [], []
+            for a, b, B in blocks:
+                i = (a[:, None, None] * D + torch.arange(D)[None, :, None]).expand_as(B)
+                j = (b[:, None, None] * D + torch.arange(D)[None, None, :]).expand_as(B)
+                ok = (pos[i] >= 0) & (pos[j] >= 0) & (B != 0)
+                r.append(pos[i][ok]); c.append(pos[j][ok]); v.append(B[ok])
+            M = torch.sparse_coo_tensor(torch.stack([torch.cat(r), torch.cat(c)]), torch.cat(v), (len(k), len(k)))
+            return M.coalesce().to_sparse_csr()
+
+        def spatial(W, ridge):
+            Fs, Fd = P["Fs"], P["Fd"]
+            g = torch.diag_embed(ridge)
+            g = g.index_add(0, self.dst, torch.einsum("ekd,ek,ekf->edf", Fd, W, Fd))
+            g = g.index_add(0, self.src, torch.einsum("ekd,ek,ekf->edf", Fs, W, Fs))
+            off = -torch.einsum("ekd,ek,ekf->edf", Fd, W, Fs)
+            return g, [(self.dst, self.src, off), (self.src, self.dst, off.transpose(1, 2))]
+
+        g, off = spatial(P["W"], P["tau"])
+        lags = []
+        for l, A, U in zip(self.lags, P["A"], P["U"]):
+            UA = U[:, :, None] * A
+            AUA = A.transpose(1, 2) @ UA
+            g = g + torch.diag_embed(U) + AUA
+            lags.append((l, U.reshape(-1)[k][:, None, None], csr([(nd, nd, AUA)]), csr([(nd, nd, UA)]),
+                         csr([(nd, nd, UA.transpose(1, 2))])))
+        out = dict(k=k, Q=csr([(nd, nd, g)] + off), lags=lags)
+        if "Wc" in P:
+            g, off = spatial(P["Wc"], P["kappa"])
+            out["Qc"] = csr([(nd, nd, g)] + off)
+        return out
+
+    def _fast(self, P, T):
+        if max(self.lags) >= T:
+            return None
+        if "_asm" not in P:
+            P["_asm"] = self._assemble(P)
+        return P["_asm"]
+
+    def _Qmv_fast(self, xn, a):
+        N, D, B, T = xn.shape
+        x = xn.reshape(N * D, B * T)[a["k"]]
+        C = len(x)
+        y = (a["Q"] @ x).view(C, B, T)
+        x = x.view(C, B, T)
+        for l, U, AUA, UA, UAt in a["lags"]:
+            y[..., :l] -= U * x[..., :l]
+            y[..., T - l:] -= (AUA @ x[..., T - l:].reshape(C, -1)).view(C, B, l)
+            y[..., l:] -= (UA @ x[..., :-l].reshape(C, -1)).view(C, B, T - l)
+            y[..., :-l] -= (UAt @ x[..., l:].reshape(C, -1)).view(C, B, T - l)
+        out = torch.zeros(N * D, B * T, dtype=xn.dtype)
+        out[a["k"]] = y.view(C, B * T)
+        return out.view(N, D, B, T)
+
     def _Qmv(self, xn, P):
+        if not torch.is_grad_enabled():
+            a = self._fast(P, xn.shape[-1])
+            if a is not None:
+                return self._Qmv_fast(xn, a)
         ds_, dts = self._cob(xn, P)
         rs = ds_ * P["W"][:, :, None]
         rts = [None if d is None else d * u[:, :, None, None] for d, u in zip(dts, P["U"])]
@@ -192,41 +266,57 @@ class SheafGMRF(nn.Module):
         return u
 
     @torch.no_grad()
-    def _cg(self, b, m, P, dg, iters=600, tol=1e-5, op=None):
-        """Solve A_mm z = b on the unknown set m (system operator op or self._op); batched over dim 2."""
-        op = (lambda v: self._op(v, P)) if op is None else op
-        Minv = m / dg
-        x = torch.zeros_like(b)
-        r = b.clone()
+    def _cg(self, b, m, P, dg, iters=600, tol=1e-5, make_op=None):
+        """Solve A_mm z = b on the unknown set m, batched over dim 2.
+
+        make_op(idx) returns the system operator for the windows idx (None: all).  Windows that have
+        converged leave the batch, so a few difficult windows do not hold back the others."""
+        if make_op is None:
+            make_op = lambda idx: (lambda v: self._op(v, P))
+        sub = lambda t, i: t if t.shape[2] == 1 else t[:, :, i]
+        red = lambda a: a.sum((0, 1, 3))
+        out = torch.zeros_like(b)
+        live = torch.arange(b.shape[2])
+        op, Minv = make_op(None), m / dg
+        x, r = torch.zeros_like(b), b.clone()
         z = Minv * r
         p = z.clone()
-        red = lambda a: a.sum((0, 1, 3))
         rz = red(r * z)
         bn = red(b * b).sqrt().clamp_min(1e-12)
-        it = 0
+        total = 0
         for it in range(iters):
             Ap = m * op(p)
             alpha = rz / red(p * Ap).clamp_min(1e-30)
             x += alpha[None, None, :, None] * p
             r -= alpha[None, None, :, None] * Ap
-            rel = red(r * r).sqrt() / bn
-            if rel.max() < tol:
+            total += len(live)
+            open_ = red(r * r).sqrt() / bn >= tol
+            n = int(open_.sum())
+            if n == 0:
                 break
             z = Minv * r
             rz_new = red(r * z)
             beta = rz_new / rz.clamp_min(1e-30)
             p = z + beta[None, None, :, None] * p
             rz = rz_new
-        self.last_iters = it + 1
-        return x
+            if n <= 0.7 * len(live) and it % 5 == 4:
+                done = torch.nonzero(~open_).ravel(); keep = torch.nonzero(open_).ravel()
+                out[:, :, live[done]] = x[:, :, done]
+                live = live[keep]
+                x, r, p = x[:, :, keep], r[:, :, keep], p[:, :, keep]
+                m, Minv, rz, bn = sub(m, keep), sub(Minv, keep), rz[keep], bn[keep]
+                op = make_op(live)
+        out[:, :, live] = x
+        self.last_iters = total / b.shape[2]                # average number of iterations per system
+        return out
 
     @staticmethod
     def detach_pack(P):
-        return {k: (v.detach() if torch.is_tensor(v) else [a.detach() for a in v]) for k, v in P.items()}
+        return {k: (v.detach() if torch.is_tensor(v) else [a.detach() for a in v]) for k, v in P.items() if k != "_asm"}
 
     @torch.no_grad()
     def _solve_mean(self, y, obs, Pd, iters=600, tol=1e-5):
-        yn = self.to_int(y); on = self.to_int(obs)
+        yn = self.to_int(y) - Pd["mean"][:, :, None, None]; on = self.to_int(obs)
         m = self.valid[:, :, None, None] * (1 - on)
         wo = self._lift(yn * on)
         mu = self._umask(m)
@@ -242,18 +332,23 @@ class SheafGMRF(nn.Module):
             P = self.pack()
         Pd = self.detach_pack(P)
         w, mu, m, dg = self._solve_mean(y, obs, Pd, iters, tol)
-        return self.to_ext(self._xpart(w)), self.to_ext(m), Pd, dg
+        return self.to_ext(self._xpart(w) + Pd["mean"][:, :, None, None]), self.to_ext(m), Pd, dg
 
     def train_surrogate(self, X, obs, Ef, P, tol=1e-5):
         """Returns (loss, surrogate) where d surrogate/d theta = d loss/d theta (implicit adjoint)."""
         Pd = self.detach_pack(P)
         w, mu, m, dg = self._solve_mean(X, obs, Pd, tol=tol)
-        xh = self.to_ext(self._xpart(w)).requires_grad_(True)
+        xh = self.to_ext(self._xpart(w) + Pd["mean"][:, :, None, None]).requires_grad_(True)
         loss = ((xh - X) ** 2 * Ef).sum() / Ef.sum().clamp_min(1)
         g = torch.autograd.grad(loss, xh)[0]
         g_sys = self._lift(self.to_int(g)) * mu
         lam = self._cg(g_sys, mu, Pd, dg, tol=tol)
+        if self.mean.requires_grad:             # observed part of the state depends on the mean
+            on = self.to_int(obs)
+            w = w.detach() * (1 - on) + (self.to_int(X) - P["mean"][:, :, None, None]) * on
         surrogate = -(lam * self._op(w, P)).sum()
+        if self.mean.requires_grad:
+            surrogate = surrogate + (self.to_int(g) * m * P["mean"][:, :, None, None]).sum()
         return loss.detach(), surrogate
 
     @torch.no_grad()
@@ -304,6 +399,12 @@ class LevelSheafGMRF(SheafGMRF):
         return P
 
     def _Qc(self, c, P):
+        if not torch.is_grad_enabled() and "_asm" in P:
+            N, D, B, _ = c.shape
+            a = P["_asm"]
+            out = torch.zeros(N * D, B, dtype=c.dtype)
+            out[a["k"]] = a["Qc"] @ c.reshape(N * D, B)[a["k"]]
+            return out.view(N, D, B, 1)
         Pc = dict(Fs=P["Fs"], Fd=P["Fd"], W=P["Wc"], U=[], tau=P["kappa"], A=[])
         ds_, _ = self._cob(c, Pc)
         rs = ds_ * Pc["W"][:, :, None]
@@ -315,6 +416,13 @@ class LevelSheafGMRF(SheafGMRF):
         sf = m * s + o * (yo - c)
         r = self._Qmv(sf, P)
         return torch.cat([m * r, -(o * r).sum(-1, keepdim=True) + self._Qc(c, P)], -1)
+
+    def _make_op(self, o, m, P):
+        def make(idx):
+            oi, mi = (o, m) if idx is None else (o[:, :, idx], m[:, :, idx])
+            zero = torch.zeros(1)
+            return lambda v: self._gradE(v, zero, oi, mi, P)
+        return make
 
     def _diag_sys(self, P, o, m):
         N, D, B, T = o.shape
@@ -340,17 +448,17 @@ class LevelSheafGMRF(SheafGMRF):
     def _solve(self, y, obs, Pd, iters=600, tol=1e-5):
         yn = self.to_int(y); o = self.to_int(obs)
         m = self.valid[:, :, None, None] * (1 - o)
-        yo = yn * o
+        yo = (yn - Pd["mean"][:, :, None, None]) * o
         mu = torch.cat([m, self.valid[:, :, None, None].expand_as(m[..., :1])], -1)
         zero = torch.zeros_like(mu)
         b = -mu * self._gradE(zero, yo, o, m, Pd)
         dg = self._diag_sys(Pd, o, m)
-        op = lambda v: self._gradE(v, torch.zeros_like(yo), o, m, Pd)
-        u = self._cg(b, mu, Pd, dg, iters=iters, tol=tol, op=op)
+        op = self._make_op(o, m, Pd)
+        u = self._cg(b, mu, Pd, dg, iters=iters, tol=tol, make_op=op)
         return u, yo, o, m, mu, dg, op
 
-    def _x_of(self, u, yo, o, m):
-        return yo + m * (u[..., :-1] + u[..., -1:])
+    def _x_of(self, u, yo, o, m, mean):
+        return yo + m * (u[..., :-1] + u[..., -1:]) + mean[:, :, None, None]
 
     def posterior_mean(self, y, obs, P=None, iters=600, tol=1e-5):
         if P is None:
@@ -358,7 +466,7 @@ class LevelSheafGMRF(SheafGMRF):
         Pd = self.detach_pack(P)
         with torch.no_grad():
             u, yo, o, m, mu, dg, op = self._solve(y, obs, Pd, iters, tol)
-            xhat = self._x_of(u, yo, o, m)
+            xhat = self._x_of(u, yo, o, m, Pd["mean"])
         self.last_level = self.to_ext(u[..., -1:].expand_as(m) * self.valid[:, :, None, None])
         return self.to_ext(xhat), self.to_ext(m), Pd, dg
 
@@ -366,12 +474,16 @@ class LevelSheafGMRF(SheafGMRF):
         Pd = self.detach_pack(P)
         with torch.no_grad():
             u, yo, o, m, mu, dg, op = self._solve(X, obs, Pd, tol=tol)
-        xh = self.to_ext(self._x_of(u, yo, o, m)).requires_grad_(True)
+        xh = self.to_ext(self._x_of(u, yo, o, m, Pd["mean"])).requires_grad_(True)
         loss = ((xh - X) ** 2 * Ef).sum() / Ef.sum().clamp_min(1)
         gx = self.to_int(torch.autograd.grad(loss, xh)[0]) * m
         g = torch.cat([gx, gx.sum(-1, keepdim=True)], -1) * mu
-        lam = self._cg(g, mu, Pd, dg, tol=tol, op=op)
+        lam = self._cg(g, mu, Pd, dg, tol=tol, make_op=op)
+        if self.mean.requires_grad:
+            yo = (self.to_int(X) - P["mean"][:, :, None, None]) * o
         surrogate = -(lam * self._gradE(u, yo, o, m, P)).sum()
+        if self.mean.requires_grad:
+            surrogate = surrogate + (gx * P["mean"][:, :, None, None]).sum()
         return loss.detach(), surrogate
 
     @torch.no_grad()
@@ -386,7 +498,7 @@ class LevelSheafGMRF(SheafGMRF):
         m = self.valid[:, :, None, None] * (1 - oS)
         mu = torch.cat([m, self.valid[:, :, None, None].expand_as(m[..., :1])], -1)
         dg = self._diag_sys(Pd, oS, m)
-        op = lambda v: self._gradE(v, torch.zeros_like(oS), oS, m, Pd)
+        op = self._make_op(oS, m, Pd)
         # rhs with covariance = system matrix:  T^T blkdiag(Q_s, Q_c) eta
         eta_s = self._noise(Pd, (N, D, B * S, T), gen)
         E_, K = Pd["Wc"].shape
@@ -394,7 +506,7 @@ class LevelSheafGMRF(SheafGMRF):
         eta_c = self._cobT(rs, [], dict(Fs=Pd["Fs"], Fd=Pd["Fd"], A=[]), (N, D, B * S, 1)) + \
             torch.randn(N, D, B * S, 1, generator=gen) * Pd["kappa"].sqrt()[:, :, None, None]
         rhs = mu * torch.cat([m * eta_s, -(oS * eta_s).sum(-1, keepdim=True) + eta_c], -1)
-        z = self._cg(rhs, mu, Pd, dg, iters=iters, tol=tol, op=op)
+        z = self._cg(rhs, mu, Pd, dg, iters=iters, tol=tol, make_op=op)
         zs, zc = z[..., :-1], z[..., -1:]
         zx = m * (zs + zc)
         sf = m * zs - oS * zc                      # = x - 1c in the homogeneous problem

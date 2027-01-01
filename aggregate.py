@@ -4,7 +4,8 @@ import numpy as np
 import data
 from common import all_cells, cell_key, RES
 
-DATASETS = ["mhealth", "beijing", "pems08", "pemsd7"]
+DATASETS = ["mhealth", "beijing", "pems08", "pemsd7", "opportunity", "london", "kddbj", "pemsbay", "pemsd7l",
+            "beijing_t96", "pemsd7_t96"]
 MAIN_METHODS = ["LinInterp", "SoftImpute", "GaussCond", "FeatProp", "BRITS", "SAITS", "TimesNet",
                 "iTransformer", "ImputeFormer", "GRIN", "Sheaf-GMRF", "SheafImpute"]
 ABL_METHODS = ["IdSheaf-GMRF", "Sheaf-GMRF (single-scale)", "IdSheaf-GMRF (two-scale)", "Sheaf-GMRF",
@@ -69,7 +70,7 @@ def meta(raw):
         for meth, seeds in meths.items():
             tt = [r.get("train_time") + (cache_time(d, sd) if meth == "SheafImpute" else 0.0)
                   for sd, r in seeds.items() if r.get("train_time") is not None]
-            it = [r.get("infer_time") for r in seeds.values() if r.get("infer_time") is not None]
+            it = [r["infer"]["wall"] for r in seeds.values() if r.get("infer")]
             npar = [r.get("n_params") for r in seeds.values() if r.get("n_params") is not None]
             cg = [np.mean(r["cg_iters"]) for r in seeds.values() if r.get("cg_iters")]
             M.setdefault(d, {})[meth] = dict(train_time=float(np.mean(tt)) if tt else None,
@@ -85,7 +86,8 @@ def tables(agg, M):
     for d in DATASETS:
         if d not in agg:
             continue
-        cells = [cell_key(p, r) for p, r in data.EVAL_CELLS[d]]
+        cells = [cell_key(p, r) for p, r in data.eval_cells(d)]
+        cells += [c for c in ("gaps@0",) if any(c in agg[d][m] for m in agg[d])]
         lines.append(f"\n=== {d}  (MAE, standardized units; mean ± std over seeds) ===")
         lines.append(f"{'method':38s}" + "".join(f"{c:>18s}" for c in cells) + f"{'avg':>10s}  seeds")
         best = {c: min(agg[d][m][c]["mae"]["mean"] for m in agg[d] if c in agg[d][m]) for c in cells}

@@ -49,6 +49,10 @@ class GaussCond:
         S = (Xz.T @ Xz) / np.maximum(cnt, 1)
         d = np.sqrt(np.clip(np.diag(S), 1e-6, None))
         R = S / d[:, None] / d[None]
+        w, V = np.linalg.eigh(R)
+        if w[0] < 0:                    # pairwise estimates with many gaps need not be a covariance matrix
+            R = (V * np.maximum(w, 0)) @ V.T
+            q = np.sqrt(np.diag(R)); R = R / q[:, None] / q[None]
         R = (1 - ridge) * R + ridge * np.eye(len(d))
         self.S = R * d[:, None] * d[None]
 

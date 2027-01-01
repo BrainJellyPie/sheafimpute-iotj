@@ -10,12 +10,12 @@ if "SHEAF_THREADS" in os.environ:
     torch.set_num_threads(int(os.environ["SHEAF_THREADS"]))
 name = sys.argv[1]
 seed = int(sys.argv[2]) if len(sys.argv) > 2 else 0
-STEPS, GBS = {"mhealth": (600, 32), "beijing": (600, 32), "pemsd7": (400, 16), "pems08": (400, 16)}[name]
+STEPS, GBS = (400, 16) if name in ("pemsd7", "pems08") else (600, 32)
 ds = data.load(name)
 out_f = f"{RES}/{name}/shrink_sweep_s{seed}.json"
 os.makedirs(f"{RES}/{name}", exist_ok=True)
 res = json.load(open(out_f)) if os.path.exists(out_f) else {}
-for lam in [float(x) for x in os.environ.get('LAMS', '0,1e-4,1e-3,1e-2,1e-1').split(',')]:
+for lam in [float(x) for x in os.environ.get('LAMS', '0,1e-3,1e-2').split(',')]:
     key = f"{lam:g}"
     if key in res:
         continue
@@ -24,7 +24,7 @@ for lam in [float(x) for x in os.environ.get('LAMS', '0,1e-4,1e-3,1e-2,1e-1').sp
     model, info = train_gmrf(ds, name, "level", seed, steps=STEPS, bs=GBS, log=lambda *a: None, val_every=100)
     torch.save((model, info), f"{data.CACHE}/sweep_{name}_{key}_s{seed}.pt")
     cells = {}
-    for p, r in data.EVAL_CELLS[name]:
+    for p, r in data.eval_cells(name):
         E = eval_mask(ds, name, p, r, seed)
         mu, _, _ = gmrf_batches(model, ds.Xte, ds.Ote, E, bs=64)
         cells[f"{p}@{r:g}"] = metrics(ds, ds.Xte, mu, E)["mae"]
